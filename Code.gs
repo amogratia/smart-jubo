@@ -69,6 +69,8 @@ function doPost(e) {
 // GET 요청에 대한 기본 보안 확인 테스트 핑
 function doGet(e) {
   if (e && e.parameter && e.parameter.action === 'reading') return readingStats_(e);   // 성경 통독 현황
+  if (e && e.parameter && e.parameter.action === 'cellRoster') return cellRoster_(e);   // 구역장: 내 구역원 명단 + 출석
+  if (e && e.parameter && e.parameter.action === 'cellSave') return cellSave_(e);       // 구역장: 출석 저장
   return ContentService.createTextOutput("스마트 주보 클라우드 서버 엔진 작동 중.");
 }
 function saveSpecialRecord_(e) {
@@ -233,4 +235,139 @@ function readingStats_(e) {
   var text = JSON.stringify(result);
   cache.put(key, text, 30);                                    // 30초 동안은 같은 결과를 재사용해 시트 부담을 줄임
   return ContentService.createTextOutput(text).setMimeType(json);
+}
+
+
+/* ============================================================
+ * 구역 모임 출석 (v1.2)
+ * 시트 '6_구역명단' : 구역 | 이름 | 구역장PIN   (구역장 본인 줄에만 PIN을 적습니다)
+ * 시트 '7_구역출석' : 모임날짜 | 구역 | 이름 | 출석 | 기록일시 | 기록자
+ * - 구역장은 앱에서 PIN만 입력합니다. PIN은 이 시트에만 있고 앱 파일(index.html)에는 들어 있지 않습니다.
+ * - PIN으로 구역이 정해지므로 구역장은 자기 구역원만 보고 고칠 수 있습니다.
+ * - 이름은 반드시 명단에 있는 이름만 저장됩니다. (앱에서 보낸 임의의 글자는 시트에 쓰지 않습니다)
+ * - PIN을 10번 틀리면 10분간 모든 구역장의 입력이 잠깁니다. (무작위 대입 방지)
+ * ============================================================ */
+var ROSTER_SHEET = '6_구역명단';
+var ROSTER_HEADER = ['구역', '이름', '구역장PIN'];
+var ATT_SHEET = '7_구역출석';
+var ATT_HEADER = ['모임날짜', '구역', '이름', '출석', '기록일시', '기록자'];
+var GUEST_NAME = '(방문자)';
+
+function jsonOut_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+
+// 명단 시트를 돌려줍니다. 없으면 머리글과 PIN 칸(글자 서식)만 만들고 null.
+function getRosterSheet_() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sh = ss.getSheetByName(ROSTER_SHEET);
+  if (!sh) {
+    sh = ss.insertSheet(ROSTER_SHEET);
+    sh.appendRow(ROSTER_HEADER);
+    sh.getRange(1, 1, 1, ROSTER_HEADER.length).setFontWeight('bold').setBackground('#E6F4EA');
+    sh.setFrozenRows(1);
+    sh.getRange('C:C').setNumberFormat('@');   // 0으로 시작하는 PIN(예: 012345)이 숫자로 바뀌지 않게
+    return null;
+  }
+  return sh;
+}
+
+// PIN으로 구역을 찾습니다. 성공하면 {cell, leader, members[]} / 실패하면 {error}
+function cellLogin_(pin) {
+  var cache = CacheService.getScriptCache();
+  var fails = Number(cache.get('cm_fail') || 0);
+  if (fails >= 10) return { error: 'locked' };
+  pin = String(pin || '').replace(/\s+/g, '');
+  if (!/^\d{4,12}$/.test(pin)) return { error: 'badpin' };
+  var sh = getRosterSheet_();
+  if (!sh || sh.getLastRow() < 2) return { error: 'noroster' };
+  var v = sh.getRange(2, 1, sh.getLastRow() - 1, 3).getDisplayValues();
+  var cell = '', leader = '', hits = 0;
+  v.forEach(function (r) {
+    if (String(r[2]).replace(/\s+/g, '') === pin && String(r[0]).trim()) {
+      hits++; cell = String(r[0]).trim(); leader = String(r[1]).trim();
+    }
+  });
+  if (hits !== 1) {                                   // 없거나(0) PIN이 겹치면(2+) 들어갈 수 없습니다
+    cache.put('cm_fail', String(fails + 1), 600);
+    return { error: hits === 0 ? 'wrongpin' : 'dup' };
+  }
+  var members = [], seen = {};
+  v.forEach(function (r) {
+    var c = String(r[0]).trim(), n = String(r[1]).trim();
+    if (c === cell && n && !seen[n]) { seen[n] = true; members.push(n); }
+  });
+  return { cell: cell, leader: leader, members: members };
+}
+
+function cellDate_(e) {
+  var d = String((e.parameter && e.parameter.date) || '').slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : '';
+}
+
+function cellRoster_(e) {
+  var date = cellDate_(e);
+  if (!date) return jsonOut_({ status: 'ERROR', message: 'bad date' });
+  var who = cellLogin_(e.parameter.pin);
+  if (who.error) return jsonOut_({ status: 'ERROR', message: who.error });
+  var present = {}, guests = 0, saved = false;
+  var sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(ATT_SHEET);
+  if (sh && sh.getLastRow() > 1) {
+    sh.getRange(2, 1, sh.getLastRow() - 1, 4).getDisplayValues().forEach(function (r) {
+      if (r[0] === date && r[1] === who.cell) {
+        saved = true;
+        if (r[2] === GUEST_NAME) guests = Number(r[3]) || 0;
+        else if (r[3] === 'O') present[r[2]] = true;
+      }
+    });
+  }
+  return jsonOut_({
+    status: 'OK', date: date, cell: who.cell, leader: who.leader, saved: saved, guests: guests,
+    members: who.members.map(function (n) { return { name: n, present: !!present[n] }; })
+  });
+}
+
+function cellSave_(e) {
+  var date = cellDate_(e);
+  if (!date) return jsonOut_({ status: 'ERROR', message: 'bad date' });
+  var lock = LockService.getScriptLock();
+  try { lock.waitLock(20000); } catch (err) { return jsonOut_({ status: 'ERROR', message: 'busy' }); }
+  try {
+    var who = cellLogin_(e.parameter.pin);
+    if (who.error) return jsonOut_({ status: 'ERROR', message: who.error });
+    var want = {};
+    String(e.parameter.present || '').split('|').forEach(function (n) { want[n.trim()] = true; });
+    var guests = Math.max(0, Math.min(99, parseInt(e.parameter.guests, 10) || 0));
+
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sh = ss.getSheetByName(ATT_SHEET);
+    if (!sh) {
+      sh = ss.insertSheet(ATT_SHEET);
+      sh.appendRow(ATT_HEADER);
+      sh.getRange(1, 1, 1, ATT_HEADER.length).setFontWeight('bold').setBackground('#E6F4EA');
+      sh.setFrozenRows(1);
+      sh.getRange('A:A').setNumberFormat('@');   // 날짜가 달력 서식으로 바뀌지 않게 글자로 고정
+    }
+    var rows = {};                                 // 모임날짜|구역|이름 → 줄 번호
+    if (sh.getLastRow() > 1) {
+      sh.getRange(2, 1, sh.getLastRow() - 1, 3).getDisplayValues().forEach(function (r, i) {
+        rows[r[0] + '|' + r[1] + '|' + r[2]] = i + 2;
+      });
+    }
+    var stamp = Utilities.formatDate(new Date(), 'Asia/Seoul', 'yyyy-MM-dd HH:mm:ss');
+    var entries = who.members.map(function (n) { return [n, want[n] ? 'O' : 'X']; });
+    entries.push([GUEST_NAME, guests]);
+    var added = [], presentCount = 0;
+    entries.forEach(function (en) {
+      if (en[1] === 'O') presentCount++;
+      var rec = [date, who.cell, en[0], en[1], stamp, who.leader];
+      var at = rows[date + '|' + who.cell + '|' + en[0]];
+      if (at) sh.getRange(at, 1, 1, 6).setValues([rec]);
+      else added.push(rec);
+    });
+    if (added.length) sh.getRange(sh.getLastRow() + 1, 1, added.length, 6).setValues(added);
+    return jsonOut_({ status: 'OK', cell: who.cell, present: presentCount, total: who.members.length, guests: guests });
+  } finally {
+    lock.releaseLock();
+  }
 }
